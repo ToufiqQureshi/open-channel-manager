@@ -1,14 +1,24 @@
 """A local, persistent hotel channel manager with simulated OTA delivery."""
 
 import argparse
-from contextlib import contextmanager
-from datetime import date, timedelta
 import json
-from pathlib import Path
 import re
 import sqlite3
 import sys
+from contextlib import contextmanager
+from dataclasses import asdict
+from datetime import date, timedelta
+from pathlib import Path
 
+from agoda_ycs import CHANNEL as AGODA_CHANNEL
+from agoda_ycs import (
+    AgodaClient,
+    AgodaError,
+    NightlyPrice,
+    RateTarget,
+    validate_id,
+    validate_range,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS properties (
@@ -67,6 +77,10 @@ CREATE TABLE IF NOT EXISTS simulated_ota (
     property_id TEXT, channel TEXT, target TEXT, payload TEXT NOT NULL,
     PRIMARY KEY (property_id, channel, target)
 );
+CREATE TABLE IF NOT EXISTS agoda_links (
+    property_id TEXT PRIMARY KEY NOT NULL REFERENCES properties(id),
+    hotel_id TEXT UNIQUE NOT NULL
+);
 """
 
 
@@ -102,8 +116,9 @@ def queue_stock(db, property_id, room_id, night):
         (property_id, room_id, night),
     ).fetchone()
     for mapping in db.execute(
-        "SELECT DISTINCT channel, ota_room FROM mappings WHERE property_id = ? AND room_id = ?",
-        (property_id, room_id),
+        """SELECT DISTINCT channel, ota_room FROM mappings
+        WHERE property_id = ? AND room_id = ? AND channel <> ?""",
+        (property_id, room_id, AGODA_CHANNEL),
     ):
         queue(db, property_id, mapping["channel"], ["availability", mapping["ota_room"], night], {
             "kind": "availability", "room": mapping["ota_room"], "date": night,
@@ -130,8 +145,9 @@ def queue_rate(db, property_id, room_id, plan_id, night, guests, amount):
 
 def queue_restrictions(db, property_id, room_id, plan_id, night, stop_sell, min_stay):
     for mapping in db.execute(
-        "SELECT channel, ota_room, ota_plan FROM mappings WHERE property_id = ? AND room_id = ? AND plan_id = ?",
-        (property_id, room_id, plan_id),
+        """SELECT channel, ota_room, ota_plan FROM mappings
+        WHERE property_id = ? AND room_id = ? AND plan_id = ? AND channel <> ?""",
+        (property_id, room_id, plan_id, AGODA_CHANNEL),
     ):
         queue(
             db, property_id, mapping["channel"],
@@ -144,6 +160,11 @@ def queue_restrictions(db, property_id, room_id, plan_id, night, stop_sell, min_
 
 
 def add_mapping(db, args):
+    if args.channel == AGODA_CHANNEL:
+        validate_id(args.ota_room, 20, "room")
+        validate_id(args.ota_plan, 20, "rate plan")
+        if not db.execute("SELECT 1 FROM agoda_links WHERE property_id = ?", (args.property,)).fetchone():
+            raise AgodaError("Run agoda-link for this property before adding an Agoda mapping.")
     conflict = db.execute(
         """SELECT 1 FROM mappings WHERE property_id = ? AND channel = ?
         AND ((room_id = ? AND ota_room <> ?) OR (room_id <> ? AND ota_room = ?))""",
@@ -272,7 +293,9 @@ def record_booking(db, args):
 
 def flush(db, limit):
     # The simulator shares this transaction, so a crash cannot lose a queued delivery.
-    jobs = db.execute("SELECT * FROM outbox ORDER BY id LIMIT ?", (limit,)).fetchall()
+    jobs = db.execute(
+        "SELECT * FROM outbox WHERE channel <> ? ORDER BY id LIMIT ?", (AGODA_CHANNEL, limit),
+    ).fetchall()
     for job in jobs:
         db.execute(
             """INSERT INTO simulated_ota VALUES (?, ?, ?, ?)
@@ -281,6 +304,85 @@ def flush(db, limit):
         )
         db.execute("DELETE FROM outbox WHERE id = ?", (job["id"],))
     return {"delivered": len(jobs)}
+
+
+def agoda_target(db: sqlite3.Connection, args: argparse.Namespace) -> RateTarget:
+    """Resolve the connected hotel and the selected local plan's remote IDs."""
+    row = db.execute(
+        """SELECT a.hotel_id, m.ota_room, m.ota_plan, p.currency
+        FROM mappings m JOIN properties p ON p.id = m.property_id
+        JOIN agoda_links a ON a.property_id = m.property_id
+        WHERE m.property_id = ? AND m.room_id = ? AND m.plan_id = ? AND m.channel = ?""",
+        (args.property, args.room, args.plan, AGODA_CHANNEL),
+    ).fetchone()
+    if row is None:
+        raise AgodaError("Link the Agoda property and map this room and rate plan first.")
+    return RateTarget(row["hotel_id"], row["ota_room"], row["ota_plan"], row["currency"])
+
+
+def agoda_sync(args: argparse.Namespace) -> dict[str, object]:
+    """Fetch remote rates or send and confirm queued prices for a single mapping."""
+    client = AgodaClient()
+    if args.command == "agoda-products":
+        with open_store(args.db) as db:
+            row = db.execute("SELECT hotel_id FROM agoda_links WHERE property_id = ?", (args.property,)).fetchone()
+        if row is None:
+            raise AgodaError("Run agoda-link for this property before fetching its catalog.")
+        return client.products(row["hotel_id"])
+
+    validate_range(args.start, args.end)
+    if args.command == "agoda-fetch":
+        with open_store(args.db) as db:
+            target = agoda_target(db, args)
+        return {
+            "hotel_id": target.hotel, "currency": target.currency,
+            "rates": [{**asdict(price), "night": price.night.isoformat()}
+                      for price in client.fetch(target, args.start, args.end)],
+        }
+
+    # shortcut: serialize live pushes per database, shard by hotel when adding workers.
+    # This lock lives outside the inventory database so network calls never block local edits.
+    store_path = args.db.resolve()
+    lock_path = store_path.with_name(store_path.name + ".agoda-lock.db")
+    lock = sqlite3.connect(lock_path, timeout=0)
+    try:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise AgodaError("Another Agoda push is running for this database.") from None
+            raise
+        with open_store(args.db) as db:
+            target = agoda_target(db, args)
+            jobs = db.execute(
+                """SELECT id, payload FROM outbox WHERE property_id = ? AND channel = ?
+                AND json_extract(target, '$[0]') = 'rate'
+                AND json_extract(target, '$[1]') = ? AND json_extract(target, '$[2]') = ?
+                AND json_extract(target, '$[3]') >= ? AND json_extract(target, '$[3]') < ?
+                ORDER BY id""",
+                (args.property, AGODA_CHANNEL, target.room, target.plan,
+                 args.start.isoformat(), args.end.isoformat()),
+            ).fetchall()
+        prices = []
+        for job in jobs:
+            payload = json.loads(job["payload"])
+            prices.append(NightlyPrice(date.fromisoformat(payload["date"]), payload["guests"], payload["amount_minor"]))
+        if not prices:
+            return {"confirmed": 0, "cleared": 0}
+        reference = client.publish(target, prices)
+        try:
+            current = set(client.fetch(target, args.start, args.end))
+        except AgodaError as exc:
+            raise AgodaError(f"Agoda reference {reference}. Read-back failed; prices remain queued. {exc}") from None
+        if not set(prices).issubset(current):
+            raise AgodaError(f"Agoda reference {reference}. Read-back differs; prices remain queued.")
+        with open_store(args.db) as db:
+            cleared = db.executemany("DELETE FROM outbox WHERE id = ? AND payload = ?", (
+                (job["id"], job["payload"]) for job in jobs
+            )).rowcount
+        return {"confirmed": len(prices), "cleared": cleared, "reference": reference}
+    finally:
+        lock.close()
 
 
 def run(db, args):
@@ -293,6 +395,9 @@ def run(db, args):
             db.execute("INSERT INTO plans VALUES (?, ?, ?)", (args.property, args.room, args.plan))
         case "map":
             add_mapping(db, args)
+        case "agoda-link":
+            validate_id(args.hotel, 20, "hotel")
+            db.execute("INSERT INTO agoda_links VALUES (?, ?)", (args.property, args.hotel))
         case "stock":
             set_stock(db, args)
         case "rate":
@@ -373,6 +478,10 @@ def parser():
         "flush": ("Deliver pending changes to the OTA simulator", ""),
         "inspect": ("Read delivered simulated OTA state", "property channel"),
         "status": ("Show pending updates and oversold nights", "property"),
+        "agoda-link": ("Associate an existing Agoda Hotel ID with this property", "property hotel"),
+        "agoda-products": ("List the linked Agoda hotel's existing rooms and rate plans", "property"),
+        "agoda-fetch": ("Read current prices for a mapped Agoda room and rate plan", "property room plan start end"),
+        "agoda-push": ("Send queued prices to Agoda and confirm them with a read-back", "property room plan start end"),
     }
     types = {
         "currency": currency, "start": calendar_date, "end": calendar_date,
@@ -386,14 +495,19 @@ def parser():
             command.add_argument(field, type=types.get(field, identifier))
         if name == "flush":
             command.add_argument("--limit", type=number(1, 10_000), default=500)
+        if name == "agoda-push":
+            command.add_argument("--apply", action="store_true", required=True, help="Allow updates to the live Agoda listing")
     return cli
 
 
 def main():
     args = parser().parse_args()
     try:
-        with open_store(args.db) as db:
-            result = run(db, args)
+        if args.command in ("agoda-products", "agoda-fetch", "agoda-push"):
+            result = agoda_sync(args)
+        else:
+            with open_store(args.db) as db:
+                result = run(db, args)
     except (ValueError, sqlite3.Error) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
