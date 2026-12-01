@@ -19,6 +19,9 @@ from agoda_ycs import (
     validate_id,
     validate_range,
 )
+from channex_bridge import COMMANDS as CHANNEX_COMMANDS
+from channex_bridge import HOSTS as CHANNEX_HOSTS
+from channex_bridge import channex_sync
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS properties (
@@ -482,6 +485,9 @@ def parser():
         "agoda-products": ("List the linked Agoda hotel's existing rooms and rate plans", "property"),
         "agoda-fetch": ("Read current prices for a mapped Agoda room and rate plan", "property room plan start end"),
         "agoda-push": ("Send queued prices to Agoda and confirm them with a read-back", "property room plan start end"),
+        "channex-catalog": ("Discover properties, room types and rate plans in Channex", ""),
+        "channex-rates": ("Read rates from an existing Channex rate plan", "rate_plan_id start end"),
+        "channex-push": ("Preview or submit a rate change via Channex", "rate_plan_id start end amount"),
     }
     types = {
         "currency": currency, "start": calendar_date, "end": calendar_date,
@@ -497,13 +503,23 @@ def parser():
             command.add_argument("--limit", type=number(1, 10_000), default=500)
         if name == "agoda-push":
             command.add_argument("--apply", action="store_true", required=True, help="Allow updates to the live Agoda listing")
+        if name in CHANNEX_COMMANDS:
+            command.add_argument("--environment", choices=CHANNEX_HOSTS, default="staging")
+        if name == "channex-catalog":
+            command.add_argument("--property-id", help="Select a property if your API key can see several hotels")
+        if name == "channex-push":
+            command.add_argument("--currency", type=currency, required=True)
+            command.add_argument("--occupancy", type=number(1, 100), help="Guests for per-person rate plans")
+            command.add_argument("--apply", action="store_true", help="Submit the update to Channex")
     return cli
 
 
 def main():
     args = parser().parse_args()
     try:
-        if args.command in ("agoda-products", "agoda-fetch", "agoda-push"):
+        if args.command in CHANNEX_COMMANDS:
+            result = channex_sync(args)
+        elif args.command in ("agoda-products", "agoda-fetch", "agoda-push"):
             result = agoda_sync(args)
         else:
             with open_store(args.db) as db:

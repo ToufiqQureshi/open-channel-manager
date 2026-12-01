@@ -36,6 +36,23 @@ python channel_manager.py inspect demo mmt
 
 Both nights start with three available rooms, drop to two after the booking, and return to three after cancellation.
 
+## Use an existing Channex connection
+
+If a hotel already uses Channex, use its existing property and OTA mappings. Otherwise, authorize Channex in each OTA extranet, map the rooms and rate plans once, and activate the channels in Channex. Channex distributes rate changes to the active mapped channels. [MakeMyTrip / Goibibo setup](https://docs.channex.io/channel-mapping-guides/mmt) · [Agoda setup](https://docs.channex.io/channel-mapping-guides/agoda)
+
+Create a property-scoped Channex user API key and set it as `CHANNEX_API_KEY` through your local environment or secret manager. Staging is the default. Add `--environment production` to each command when authorized to operate on a production account. Channex documents that production user API keys require an active subscription and that new PMS integrations have a certification process. [API key setup](https://docs.channex.io/application-documentation/api-key-access) · [PMS certification](https://docs.channex.io/api-v.1-documentation/pms-certification-tests)
+
+```sh
+python channel_manager.py channex-catalog
+python channel_manager.py channex-rates RATE_PLAN_UUID 2027-01-01 2027-01-03
+python channel_manager.py channex-push RATE_PLAN_UUID 2027-01-01 2027-01-03 4500.00 --currency INR
+python channel_manager.py channex-push RATE_PLAN_UUID 2027-01-01 2027-01-03 4500.00 --currency INR --apply
+```
+
+The catalog automatically shows rooms and rate plans when the key can see one hotel. If it can see several, run `channex-catalog --property-id PROPERTY_UUID` to select one. Dates include the start and exclude the end, with up to 31 nights per command. Prices use major currency units, so `4500.00` means ₹4,500. Choose a manual rate plan and specify `--occupancy` for a per-person plan.
+
+`channex-push` previews by default. A submitted update returns its Channex task IDs. That confirms acceptance into Channex's queue. Use `channex-rates` for the Channex calendar, **Property Tasks** for processing, and **Channels → Actions → View Logs** or the OTA extranet for downstream delivery. The bridge reads the Channex calendar and submits rates directly. Its rate commands operate independently of the local simulator database. [Rates API](https://docs.channex.io/api-v.1-documentation/ari) · [Property Tasks](https://docs.channex.io/application-documentation/property-tasks) · [Channel logs](https://docs.channex.io/application-documentation/channels-management)
+
 ## Data and sync
 
 - Inventory is shared by all rate plans and channels mapped to a room. Prices are set per date, rate plan, and occupancy. Restrictions support stop-sell and minimum stay on arrival.
@@ -64,6 +81,7 @@ python channel_manager.py agoda-push demo deluxe breakfast 2027-01-01 2027-01-03
 
 ## Integration status
 
+- **Channex bridge** — Property and rate-plan discovery, rate fetch, preview and push are covered by mocked API tests. A live test requires an authorized Channex key and a connected OTA property.
 - **Agoda YCS** — Rate fetch and push use the official API and have tests with mocked Agoda responses. Live pilot verification and Agoda certification are pending. Availability, restrictions, and booking sync currently run in the simulator. [Agoda certification requirements](https://developer.agoda.com/supply/docs/certification)
 - **MakeMyTrip / Goibibo** — Simulated. A live connector requires the supply API contract and authorized hotel credentials. A Hotel Code and access token are issued against a selected channel manager. [Go-MMT property connection guide](https://partners.go-mmt.com/support/solutions/articles/81000197192-how-can-i-map-my-property-s-channel-manager-with-ingo-mmt-extranet-)
 - **Other OTAs** — Simulated. Each live connector requires its own supply API access, property authorization, and pilot verification.
